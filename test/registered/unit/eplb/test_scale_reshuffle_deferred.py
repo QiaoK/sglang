@@ -78,14 +78,16 @@ class TestScaleReshuffle(CustomTestCase):
         mgr._rebalance_disabled_reason = None
         mgr._rebalance_disabled_logged = False
         mgr._deferred_scale_reshuffle_armed = False
+        mgr._shrink_prestage_armed = False
+        mgr._shrink_prestage_latched = False
         mgr._main_generator = mgr._entrypoint()
 
-        def prepare(ok, cohort_size, timeout_s):
+        def prepare(ok, cohort_size, timeout_s, **kwargs):
             self.events.append(f"vote:prepare:{ok}")
             self.vote_args.append(("prepare", None, timeout_s))
             return ok, "round"
 
-        def vote(ok, cohort_size, tag, *, round_key=None, timeout_s=60.0):
+        def vote(ok, cohort_size, tag, *, round_key=None, timeout_s=60.0, **kwargs):
             self.events.append(f"vote:{tag}:{ok}")
             self.vote_args.append((tag, round_key, timeout_s))
             return ok

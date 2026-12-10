@@ -1148,6 +1148,16 @@ def beat_heartbeat() -> None:
         )
 
 
+def cohort_tally_add(key: str, value: int) -> Optional[int]:
+    """Add to a store counter and return its total; None without a store. Read with 0
+    once a vote every adder casts afterwards has passed, the total is final and alike
+    on every rank."""
+    store = _store_or_none(f"[Elastic EP][tally] {key}")
+    if store is None:
+        return None
+    return int(store.add(key, value))
+
+
 def read_heartbeats(ranks: Sequence[int]) -> dict:
     """Liveness tick of each rank. Zero means a rank that has never beaten."""
     store = _store_or_none()
@@ -1622,6 +1632,32 @@ def departure_reset() -> None:
     global _departure_announced, _departure_cleared
     _departure_announced = False
     _departure_cleared = False
+
+
+# Same gather: ranks enter DRAIN on their own ticks, and work keyed to forward passes
+# must start on one forward for all of them, so it keys off the verdict.
+_shrink_draining = False
+_shrink_drain_aligned = False
+
+
+def shrink_drain_mark(draining: bool) -> None:
+    global _shrink_draining
+    _shrink_draining = draining
+
+
+def shrink_drain_pending() -> bool:
+    """Our mlp_sync gather element: True while this rank is not in DRAIN."""
+    return not _shrink_draining
+
+
+def shrink_drain_observe(aligned: bool) -> None:
+    global _shrink_drain_aligned
+    _shrink_drain_aligned = aligned
+
+
+def shrink_drain_aligned() -> bool:
+    """Every live rank is in DRAIN, as of this iteration's gather."""
+    return _shrink_drain_aligned
 
 
 def retire_barrier_post() -> _BarrierHandle:

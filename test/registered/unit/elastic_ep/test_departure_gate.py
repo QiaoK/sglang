@@ -17,6 +17,10 @@ from sglang.srt.elastic_ep.elastic_ep import (
     departure_observe,
     departure_pending,
     departure_reset,
+    shrink_drain_aligned,
+    shrink_drain_mark,
+    shrink_drain_observe,
+    shrink_drain_pending,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -48,6 +52,25 @@ class TestDepartureGate(CustomTestCase):
         departure_reset()
         self.assertTrue(departure_pending())
         self.assertFalse(departure_cleared())
+
+
+class TestShrinkDrainGate(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(shrink_drain_mark, False)
+        self.addCleanup(shrink_drain_observe, False)
+
+    def test_entering_drain_stops_holding_and_only_the_gather_aligns(self):
+        shrink_drain_mark(False)
+        shrink_drain_observe(False)
+        self.assertTrue(shrink_drain_pending())
+        shrink_drain_mark(True)
+        self.assertFalse(shrink_drain_pending())
+        self.assertFalse(shrink_drain_aligned(), "this rank alone is not the cohort")
+        shrink_drain_observe(True)
+        self.assertTrue(shrink_drain_aligned())
+        shrink_drain_mark(False)
+        self.assertTrue(shrink_drain_pending())
 
 
 if __name__ == "__main__":

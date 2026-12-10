@@ -10,6 +10,7 @@ import torch
 
 from sglang.srt.elastic_ep.expert_map_repair import (
     local_relabelled_logicals,
+    prestaged_shrink_p2l,
     repair_orphan_logicals,
 )
 from sglang.test.test_utils import CustomTestCase
@@ -54,6 +55,42 @@ class TestRepairOrphanLogicals(CustomTestCase):
             with self.subTest(rows=rows):
                 with self.assertRaisesRegex(RuntimeError, "ep-num-redundant-experts"):
                     repair_orphan_logicals(shrunk_p2l=torch.tensor(rows), num_logical=n)
+
+
+class TestPrestagedShrinkP2l(CustomTestCase):
+    # Two survivors of two slots, one retiree; logicals 2 and 3 live only on the
+    # retiree in layer 0, and layer 1 is already covered.
+    P2L = [[0, 0, 1, 1, 2, 3], [0, 1, 2, 3, 0, 1]]
+
+    def test_survivor_slots_get_the_shrink_repair_and_retiree_slots_keep_theirs(self):
+        p2l = torch.tensor(self.P2L)
+        prestaged, layers = prestaged_shrink_p2l(p2l, survivor_slots=4, num_logical=4)
+        self.assertEqual(layers, [0])
+        shrunk = p2l[:, :4].clone()
+        repair_orphan_logicals(shrunk_p2l=shrunk, num_logical=4)
+        self.assertTrue(torch.equal(prestaged[:, :4], shrunk))
+        self.assertTrue(torch.equal(prestaged[:, 4:], p2l[:, 4:]))
+        self.assertTrue(torch.equal(p2l, torch.tensor(self.P2L)), "input untouched")
+
+    def test_the_shrink_then_finds_nothing_to_reload(self):
+        prestaged, _ = prestaged_shrink_p2l(
+            torch.tensor(self.P2L), survivor_slots=4, num_logical=4
+        )
+        shrunk = prestaged[:, :4].clone()
+        self.assertEqual(repair_orphan_logicals(shrunk_p2l=shrunk, num_logical=4), {})
+
+    def test_every_logical_stays_served_at_the_pre_shrink_width(self):
+        prestaged, _ = prestaged_shrink_p2l(
+            torch.tensor(self.P2L), survivor_slots=4, num_logical=4
+        )
+        for layer in prestaged.tolist():
+            self.assertLessEqual(set(range(4)), set(layer))
+
+    def test_a_covered_map_needs_no_prestage(self):
+        p2l = torch.tensor([[0, 1, 2, 3, 0, 1]])
+        prestaged, layers = prestaged_shrink_p2l(p2l, survivor_slots=4, num_logical=4)
+        self.assertEqual(layers, [])
+        self.assertTrue(torch.equal(prestaged, p2l))
 
 
 class TestLocalRelabelledLogicals(CustomTestCase):
