@@ -56,6 +56,7 @@ from sglang.srt.elastic_ep.elastic_ep import (
     clear_expert_map_inbox,
     clear_recover_cohort,
     cohort_vote_via_store,
+    elastic_grow_reuses_cuda_graph,
     get_healthy_expert_location_src_rank,
     get_scale_cohort,
     grow_request_aligned,
@@ -630,6 +631,20 @@ class ModelRunner:
             or not get_exec().moe.is_ep_offset_joiner
         ):
             return
+        if self._joiner_ready_is_deferred() and elastic_grow_reuses_cuda_graph():
+            # Joins once captured (_join_after_capture), so the survivors, who keep
+            # their graphs, serve through this joiner's KV allocation and capture.
+            from sglang.srt.layers.moe.token_dispatcher.nixl import NixlEPBuffer
+
+            parallel = get_parallel()
+            offset = parallel.ep_join_rank_offset
+            # Captured in the DP width it joins at; the join re-applies it.
+            self._apply_dp_size(offset + parallel.tp_size, offset + parallel.tp_rank)
+            NixlEPBuffer.defer_wiring()
+            return
+        self._join_elastic_ep_cohort()
+
+    def _join_elastic_ep_cohort(self, *, keep_gatherers: bool = False) -> None:
         is_scale = get_exec().moe.is_ep_scale_joiner
         parallel = get_parallel()
         offset = parallel.ep_join_rank_offset
@@ -663,7 +678,7 @@ class ModelRunner:
                 ep_rank=global_ep_rank,
             )
         )
-        self._reinit_expert_distribution_recorder()
+        self._reinit_expert_distribution_recorder(keep_gatherers=keep_gatherers)
 
         from sglang.srt.layers.dp_attention import enable_joiner_all_gather
 
@@ -1431,9 +1446,12 @@ class ModelRunner:
 
         # Must match the joiner init's predicate exactly: a second post waits forever.
         if self._joiner_ready_is_deferred():
+            join_after_capture = elastic_grow_reuses_cuda_graph()
             if defer_decode_capture:
-                self._recapture_elastic_cuda_graphs()
+                self._recapture_elastic_cuda_graphs(before_join=join_after_capture)
                 finalize_cuda_graph_capture(self)
+            if join_after_capture:
+                self._join_after_capture()
             self._finish_joiner_ready(
                 get_parallel().ep_join_rank_offset + get_parallel().tp_size
             )
@@ -2520,11 +2538,9 @@ class ModelRunner:
     def _reset_eplb_after_elastic_scale_failure(self) -> None:
         if self.eplb_manager is None:
             return
-        set_global_expert_distribution_recorder(
-            ExpertDistributionRecorder.init_new(
-                get_global_expert_location_metadata(),
-                rank=self._elastic_global_rank(),
-            )
+        # Reused graphs replay on, writing the gatherers they captured.
+        self._reinit_expert_distribution_recorder(
+            keep_gatherers=get_exec().moe.elastic_ep_reuse_cuda_graph
         )
         self._rearm_eplb_after_elastic_scale()
 
@@ -2606,7 +2622,10 @@ class ModelRunner:
         )
 
         ElasticEPStateManager.on_scale(effective_size, target_size)
-        self._reinit_expert_distribution_recorder()
+        keep_cuda_graph = (
+            self._elastic_cuda_graph_enabled() and elastic_grow_reuses_cuda_graph()
+        )
+        self._reinit_expert_distribution_recorder(keep_gatherers=keep_cuda_graph)
 
         if self.eplb_manager is not None:
             self.eplb_manager.disable_rebalance(
@@ -2622,8 +2641,9 @@ class ModelRunner:
             # Single-writer store: rank 0 publishes the seed the joiner waits on.
             sync_random_seed_via_store(is_source=True)
 
-        recapture_cuda_graph = self._elastic_cuda_graph_enabled()
-        if recapture_cuda_graph:
+        if keep_cuda_graph:
+            self._keep_elastic_cuda_graphs_for_grow()
+        elif self._elastic_cuda_graph_enabled():
             self._recapture_elastic_cuda_graphs()
         ElasticEPStateManager.mark_syncing_new_world()
         # Commit before the barrier (see shrink finalizer note).
@@ -2667,6 +2687,43 @@ class ModelRunner:
             and check_cuda_graph_backend(Phase.DECODE, Backend.FULL)
         )
 
+    def _keep_elastic_cuda_graphs_for_grow(self) -> None:
+        from sglang.srt.layers.moe.token_dispatcher.nixl import NixlEPBuffer
+
+        tic = time.perf_counter()
+        # The joiners all-gather this as they join (_join_after_capture).
+        sync_elastic_cuda_graph_config(
+            config=resolve_elastic_cuda_graph_config(self),
+            device=self.device,
+            world_group=dist.group.WORLD,
+        )
+        # No warmup dispatch wires the joiners here, and theirs waits on this side.
+        NixlEPBuffer.connect_scaled_ranks()
+        logger.info(
+            "[Elastic EP] decode CUDA graphs kept across the scale-up; joiners "
+            "wired in %.2f s",
+            time.perf_counter() - tic,
+        )
+
+    def _join_after_capture(self) -> None:
+        """A joiner's side of the survivors' _finalize_scale_up, run once its graphs
+        are captured; the survivors serve until it joins."""
+        from sglang.srt.layers.moe.token_dispatcher.nixl import NixlEPBuffer
+
+        tic = time.perf_counter()
+        # Its graphs record into the gatherers they captured.
+        self._join_elastic_ep_cohort(keep_gatherers=True)
+        sync_elastic_cuda_graph_config(
+            config=resolve_elastic_cuda_graph_config(self),
+            device=self.device,
+            world_group=dist.group.WORLD,
+        )
+        NixlEPBuffer.connect_deferred_ranks()
+        logger.info(
+            "[Elastic EP] joined after capturing decode CUDA graphs; join took %.2f s",
+            time.perf_counter() - tic,
+        )
+
     def _validate_elastic_cuda_graph_recapture(self) -> None:
         if not self._elastic_cuda_graph_enabled():
             return
@@ -2691,11 +2748,14 @@ class ModelRunner:
         # No config verify: its all-gather runs over WORLD, which counts departed ranks.
         self._recapture_elastic_cuda_graphs(after_shrink=True)
 
-    def _recapture_elastic_cuda_graphs(self, *, after_shrink: bool = False) -> None:
+    def _recapture_elastic_cuda_graphs(
+        self, *, after_shrink: bool = False, before_join: bool = False
+    ) -> None:
         if not after_shrink and not self._elastic_cuda_graph_enabled():
             return
         tic = time.perf_counter()
-        if not after_shrink:
+        # A joiner capturing before it joins syncs the config as it joins.
+        if not after_shrink and not before_join:
             sync_elastic_cuda_graph_config(
                 config=resolve_elastic_cuda_graph_config(self),
                 device=self.device,
@@ -2706,7 +2766,9 @@ class ModelRunner:
             eager_runner=self.eager_runner,
         )
         self.decode_cuda_graph_runner = None
-        capture = recapture_elastic_cuda_graph(model_runner=self)
+        capture = recapture_elastic_cuda_graph(
+            model_runner=self, joined=not before_join
+        )
         self.decode_cuda_graph_runner = capture.runner
         self.decode_cuda_graph_capture_bs = list(capture.runner.capture_bs)
         self.graph_memory_usage = replace_graph_memory_usage(
@@ -2732,9 +2794,14 @@ class ModelRunner:
         reconciled = ElasticEPStateManager.get_effective_ep_size() or effective_size
         self._narrow_to_reconciled_width(reconciled)
         # A failure after the mask flip can narrow this rank under graphs captured at
-        # the old width. Read after the narrowing, which may itself have failed.
+        # the old width; reused graphs replay at any. Read after the narrowing, which
+        # may itself have failed.
         runner = self.decode_cuda_graph_runner
-        if runner is not None and runner.num_dp_ranks != get_parallel().num_dp_ranks:
+        if (
+            runner is not None
+            and not get_exec().moe.elastic_ep_reuse_cuda_graph
+            and runner.num_dp_ranks != get_parallel().num_dp_ranks
+        ):
             self._elastic_pending_graph_recapture = True
         self._report_elastic_scale_failure(error, reconciled)
         if self._elastic_global_rank() == 0:

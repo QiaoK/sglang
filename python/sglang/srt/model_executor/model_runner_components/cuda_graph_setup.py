@@ -218,6 +218,7 @@ class ElasticCudaGraphConfig(msgspec.Struct, frozen=True, kw_only=True):
     disable_padding: bool = False
     enable_two_batch_overlap: bool = False
     capture_hidden_mode: CaptureHiddenMode = CaptureHiddenMode.NULL
+    grow_reuses_graphs: bool = False
 
     def signature(self) -> tuple:
         if self.decode_backend != Backend.FULL:
@@ -232,6 +233,7 @@ class ElasticCudaGraphConfig(msgspec.Struct, frozen=True, kw_only=True):
             self.disable_padding,
             self.enable_two_batch_overlap,
             self.capture_hidden_mode,
+            self.grow_reuses_graphs,
         )
 
 
@@ -246,6 +248,8 @@ def validate_elastic_cuda_graph_recapture() -> None:
 def resolve_elastic_cuda_graph_config(
     model_runner: ModelRunner,
 ) -> ElasticCudaGraphConfig:
+    from sglang.srt.elastic_ep.elastic_ep import elastic_grow_reuses_cuda_graph
+
     decode_backend = (
         Backend.FULL
         if check_cuda_graph_backend(Phase.DECODE, Backend.FULL)
@@ -270,6 +274,8 @@ def resolve_elastic_cuda_graph_config(
         disable_padding=get_exec().graph.disable_cuda_graph_padding,
         enable_two_batch_overlap=get_exec().overlap.enable_two_batch_overlap,
         capture_hidden_mode=get_server_return_hidden_states_mode(),
+        # The joiners and the survivors must agree on which side captures.
+        grow_reuses_graphs=elastic_grow_reuses_cuda_graph(),
     )
 
 
@@ -400,8 +406,9 @@ def refresh_deep_gemm_layout_memory_budget(
 def recapture_elastic_cuda_graph(
     *,
     model_runner: ModelRunner,
+    joined: bool = True,
 ) -> GraphCapture:
-    refresh_deep_gemm_layout_memory_budget(model_runner, joined=True)
+    refresh_deep_gemm_layout_memory_budget(model_runner, joined=joined)
     # Warmup may communicate, so every rank repeats it after the rendezvous.
     model_runner._kernel_warmed_up = False
     capture = capture_decode_graph(model_runner=model_runner)

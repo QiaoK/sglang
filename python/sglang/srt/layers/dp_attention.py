@@ -1585,9 +1585,12 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
         if get_exec().moe.elastic_ep_backend is not None:
             from sglang.srt.elastic_ep.elastic_ep import (
                 elastic_expanded_world_enabled,
+                elastic_grow_reuses_cuda_graph,
             )
 
-            if elastic_expanded_world_enabled():
+            # A grow that keeps the launch graphs needs them captured in the
+            # expanded-world mode they will replay in.
+            if elastic_expanded_world_enabled() or elastic_grow_reuses_cuda_graph():
                 return True
         if (
             get_parallel().moe_dense_tp_size is None

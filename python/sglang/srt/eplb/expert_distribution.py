@@ -51,6 +51,7 @@ from sglang.srt.observability.metrics_collector import (
 from sglang.srt.runtime_context import get_device as get_device_namespace
 from sglang.srt.runtime_context import (
     get_exec,
+    get_parallel,
     get_platform,
     get_schedule,
     logs_expert_balancedness_to_server_log,
@@ -242,7 +243,7 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
 
     def adopt_single_pass_gatherers(self, previous: ExpertDistributionRecorder):
         """Take over ``previous``'s gatherers, which a kept decode graph writes.
-        Shrink only: a grow recaptures and needs gatherers at its own width."""
+        They are sized for --max-ep-size (_global_physical_capacity)."""
         if not isinstance(previous, _ExpertDistributionRecorderReal):
             return
         kept = previous._single_pass_gatherers
@@ -250,6 +251,10 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
             f"{sorted(kept)} != {sorted(self._single_pass_gatherers)}"
         )
         for gatherer in kept.values():
+            # collect() slices to its metadata's width, which scales in place.
+            assert (
+                gatherer._expert_location_metadata is self._expert_location_metadata
+            ), "the expert layout no longer fits the kept decode CUDA graphs"
             gatherer.reset()
         self._single_pass_gatherers = kept
 
@@ -611,6 +616,16 @@ def _list_sum(a: List, b: List) -> List:
     return [x + y for x, y in zip(a, b, strict=True)]
 
 
+def _global_physical_capacity(metadata: ExpertLocationMetadata) -> int:
+    """Physical experts a global-physical gatherer holds. A decode graph kept
+    across an elastic grow writes the gatherer it was captured with, so under
+    --elastic-ep-reuse-cuda-graph it is sized for the --max-ep-size width."""
+    max_ep_size = get_parallel().max_ep_size
+    if not get_exec().moe.elastic_ep_reuse_cuda_graph or not max_ep_size:
+        return metadata.num_physical_experts
+    return metadata.num_local_physical_experts * max_ep_size
+
+
 class _LayerBasedGpuSinglePassGatherer(_SinglePassGatherer):
     def __init__(self, *args, enable_global_physical_experts: bool, **kwargs):
         super().__init__(*args, **kwargs)
@@ -622,7 +637,7 @@ class _LayerBasedGpuSinglePassGatherer(_SinglePassGatherer):
             (
                 self._expert_location_metadata.num_layers,
                 (
-                    self._expert_location_metadata.num_physical_experts
+                    _global_physical_capacity(self._expert_location_metadata)
                     if enable_global_physical_experts
                     else self._expert_location_metadata.num_local_physical_experts
                 ),

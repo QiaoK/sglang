@@ -537,6 +537,21 @@ def elastic_expanded_world_enabled() -> bool:
     return ElasticEPStateManager.get_data_plane_ep_size() > inst.original_ep_size
 
 
+def elastic_grow_reuses_cuda_graph() -> bool:
+    """Whether a scale-up keeps the survivors' decode graphs, so that only the
+    joiners capture. Reads launch configuration only; the joiners' must match."""
+    parallel = get_parallel()
+    return (
+        get_exec().moe.elastic_ep_reuse_cuda_graph
+        and parallel.max_ep_size is not None
+        and parallel.max_ep_size > parallel.tp_size
+        # A kept graph replays its DP gathers in the group and slot it captured, and
+        # a grow changes both; this layout runs none (dense MLP and LM head DP-local).
+        and parallel.enable_dp_lm_head
+        and parallel.moe_dense_tp_size == 1
+    )
+
+
 def _refresh_ep_members() -> None:
     from sglang.srt.layers.moe.token_dispatcher.mooncake import EPBuffer
 

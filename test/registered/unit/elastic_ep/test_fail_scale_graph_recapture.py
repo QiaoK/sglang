@@ -13,7 +13,7 @@ register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 LAUNCH_WIDTH = 4
 
 
-def _fail_scale(live_width, has_decode_graph=True):
+def _fail_scale(live_width, has_decode_graph=True, reuse=False):
     """Fail a scale on a runner captured at LAUNCH_WIDTH; True if it asks to rebuild."""
     runner = ModelRunner.__new__(ModelRunner)
     runner._elastic_pending_graph_recapture = False
@@ -27,9 +27,11 @@ def _fail_scale(live_width, has_decode_graph=True):
     state = mock.Mock(spec=["fail_scale", "get_effective_ep_size"])
     state.get_effective_ep_size.return_value = live_width
     parallel = SimpleNamespace(num_dp_ranks=live_width)
+    exec_ = SimpleNamespace(moe=SimpleNamespace(elastic_ep_reuse_cuda_graph=reuse))
     with (
         mock.patch.object(model_runner_module, "ElasticEPStateManager", state),
         mock.patch.object(model_runner_module, "get_parallel", lambda: parallel),
+        mock.patch.object(model_runner_module, "get_exec", lambda: exec_),
         mock.patch.object(
             model_runner_module, "reset_barriers_after_failure"
         ) as reset_barriers,
@@ -54,6 +56,10 @@ class TestFailScaleGraphRecapture(unittest.TestCase):
         """A rejection before the mask flip changes nothing, so nothing to rebuild."""
         self.assertFalse(_fail_scale(LAUNCH_WIDTH))
         self.assertFalse(_fail_scale(LAUNCH_WIDTH - 1, has_decode_graph=False))
+
+    def test_reused_graphs_replay_at_any_width(self):
+        """Graphs kept under --elastic-ep-reuse-cuda-graph dispatch at capacity."""
+        self.assertFalse(_fail_scale(LAUNCH_WIDTH - 1, reuse=True))
 
 
 if __name__ == "__main__":

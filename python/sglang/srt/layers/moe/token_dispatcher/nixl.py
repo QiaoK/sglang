@@ -87,6 +87,7 @@ class NixlEPBuffer:
                 scale_to=None,
                 dispatch_ep_size=None,
                 reuse_graphs=False,  # Read from --elastic-ep-reuse-cuda-graph at build.
+                deferred_wiring=False,  # See defer_wiring.
                 # Peer-fault state: one per process, since there is one transport mask.
                 mask_buffer=None,
                 mask_width=None,
@@ -274,6 +275,34 @@ class NixlEPBuffer:
             )
 
     @classmethod
+    def defer_wiring(cls) -> None:
+        """Build the buffer wired to this joiner's cohort alone, the survivors masked:
+        a joiner that captures before it joins cannot rendezvous with survivors that
+        are still serving."""
+        state = cls._state()
+        assert state.buffer is None, "the NIXL buffer is already wired"
+        state.deferred_wiring = True
+
+    @classmethod
+    def connect_deferred_ranks(cls) -> None:
+        """Wire the survivors defer_wiring left out, alongside their
+        connect_scaled_ranks. Connecting unmasks them."""
+        state = cls._state()
+        deferred, state.deferred_wiring = state.deferred_wiring, False
+        if deferred and state.buffer is not None:
+            survivors = list(range(ElasticEPStateManager.get_ep_join_rank_offset()))
+            cls._connect_ranks(state, survivors, tag="join")
+            nixl_wired_barrier_via_store(state.connected_ep_size)
+
+    @classmethod
+    def connect_scaled_ranks(cls) -> None:
+        """Wire the ranks on_scale admitted now rather than at the next dispatch;
+        a survivor that keeps its graphs runs none before the ready barrier."""
+        state = cls._state()
+        if state.buffer is not None and state.scale_to > state.connected_ep_size:
+            cls._update_connections(state, state.scale_to)
+
+    @classmethod
     def _connect_ranks(cls, state, ranks: list, *, tag: str) -> None:
         current_store = get_global_tcp_store()
         if current_store is not None:
@@ -381,7 +410,8 @@ class NixlEPBuffer:
         )
         initial_ep_size = offset + world_size
         scale_to = max(initial_ep_size, state.scale_to or 0)
-        cls._connect_ranks(state, list(range(scale_to)), tag="initial")
+        first = offset if state.deferred_wiring else 0
+        cls._connect_ranks(state, list(range(first, scale_to)), tag="initial")
         state.connected_ep_size = scale_to
         state.scale_to = scale_to
         state.reuse_graphs = get_exec().moe.elastic_ep_reuse_cuda_graph
@@ -390,7 +420,12 @@ class NixlEPBuffer:
             cls._mask_unwired(state, list(range(scale_to, nixl_max_ranks)))
         else:
             state.dispatch_ep_size = scale_to
-        nixl_wired_barrier_via_store(scale_to)
+        if state.deferred_wiring:
+            cls._mask_unwired(state, list(range(offset)))
+            # The store barrier spans the width, whose survivors are still serving.
+            dist.barrier(group=get_parallel().tp_group.cpu_group)
+        else:
+            nixl_wired_barrier_via_store(scale_to)
         return state.buffer
 
     @classmethod
