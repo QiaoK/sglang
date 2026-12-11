@@ -198,6 +198,7 @@ class MLPSyncBatchInfo:
     def _get_local_tensor(self, device, dtype=torch.int64) -> torch.Tensor:
         from sglang.srt.elastic_ep.elastic_ep import (
             departure_pending,
+            grow_request_pending,
             shrink_drain_pending,
         )
 
@@ -218,6 +219,7 @@ class MLPSyncBatchInfo:
                 self.drain_state,
                 self.last_step_id,
                 int(self.full_gc_vote),
+                int(grow_request_pending()),
                 int(shrink_drain_pending()),
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
@@ -244,6 +246,7 @@ class MLPSyncBatchInfo:
                 DRAIN_STATE_NO_LISTENER,  # drain_state
                 0,  # last_step_id
                 0,  # full_gc_vote
+                0,  # grow_request_pending: an absent slot does not vote.
                 0,  # shrink_drain_pending
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
@@ -255,6 +258,8 @@ class MLPSyncBatchInfo:
         """Populate gather-derived metadata from the sole attention-DP rank."""
         from sglang.srt.elastic_ep.elastic_ep import (
             departure_observe,
+            grow_request_observe,
+            grow_request_pending,
             shrink_drain_observe,
             shrink_drain_pending,
         )
@@ -262,6 +267,7 @@ class MLPSyncBatchInfo:
         # Sole rank, so there is no cohort to fall out of step with.
         departure_observe(True)
         shrink_drain_observe(not shrink_drain_pending())
+        grow_request_observe(not grow_request_pending())
         self.tp0_info_cpu = self._get_local_tensor(device="cpu").view(1, -1)
         self.global_num_tokens = [self.num_tokens]
         self.global_num_tokens_for_logprob = [self.num_tokens_for_logprob]
@@ -282,6 +288,7 @@ class MLPSyncBatchInfo:
     ):
         from sglang.srt.elastic_ep.elastic_ep import (
             departure_observe,
+            grow_request_observe,
             shrink_drain_observe,
         )
 
@@ -347,6 +354,7 @@ class MLPSyncBatchInfo:
         # Post-normalisation, so a stale retired row cannot hold the cohort in DRAIN.
         departure_observe(int(tp0_info_cpu[:, -1].sum()) == 0)
         shrink_drain_observe(int(global_info_cpu[..., -2].sum()) == 0)
+        grow_request_observe(int(global_info_cpu[..., -3].sum()) == 0)
         self.global_num_tokens = tp0_info_cpu[:, 0].tolist()
         self.global_num_tokens_for_logprob = tp0_info_cpu[:, 1].tolist()
         if use_all_reduce:

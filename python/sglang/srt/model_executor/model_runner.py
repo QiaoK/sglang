@@ -58,6 +58,7 @@ from sglang.srt.elastic_ep.elastic_ep import (
     cohort_vote_via_store,
     get_healthy_expert_location_src_rank,
     get_scale_cohort,
+    grow_request_aligned,
     join_faulted_rank_process_groups,
     join_process_groups,
     join_scale_process_group,
@@ -2809,6 +2810,8 @@ class ModelRunner:
             # Only survivors vote: the tally is sized by the voter's own width, so a
             # rank already at the target counts in a namespace nobody reads.
             if not pending_recover:
+                if get_parallel().attn_dp_enabled and not grow_request_aligned():
+                    return
                 cohort = get_scale_cohort(effective_size)
                 # Survivors read the cohort key microseconds apart, so one can
                 # branch into the scale path while peers post another mlp_sync.

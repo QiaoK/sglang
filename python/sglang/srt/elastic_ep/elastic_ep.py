@@ -1660,6 +1660,34 @@ def shrink_drain_aligned() -> bool:
     return _shrink_drain_aligned
 
 
+# Same gather: each DP leader receives the scale request on its own tick, and the
+# admission vote blocks peers still posting mlp_syncs, so it waits on the verdict.
+_grow_request_aligned = False
+
+
+def grow_request_pending() -> bool:
+    """Our mlp_sync gather element: True until this rank holds a grow request and
+    sees the joiners' cohort, without which the admission vote fails."""
+    inst = ElasticEPStateManager.instance()
+    return not (
+        inst is not None
+        and inst.scale_phase == "waiting_for_cohort"
+        and inst.pending_ep_size is not None
+        and inst.pending_ep_size > inst.effective_ep_size
+        and get_scale_cohort(inst.effective_ep_size) is not None
+    )
+
+
+def grow_request_observe(aligned: bool) -> None:
+    global _grow_request_aligned
+    _grow_request_aligned = aligned
+
+
+def grow_request_aligned() -> bool:
+    """Every live rank holds the grow request, as of this iteration's gather."""
+    return _grow_request_aligned
+
+
 def retire_barrier_post() -> _BarrierHandle:
     """Post the WORLD retire barrier. BARRIER_SKIP = nothing to sync; None = post
     failed, caller must retry. Over the store, not a collective: Mooncake issues each
