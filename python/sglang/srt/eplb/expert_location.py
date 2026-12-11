@@ -398,6 +398,7 @@ class ExpertLocationMetadata:
             other_field = getattr(other, field)
             assert (self_field is not None) == (other_field is not None), field
             if self_field is not None:
+                assert self_field.shape == other_field.shape, field
                 self_field.copy_(other_field)
 
         # Rebound rather than written: these index expert weights at the live
@@ -647,12 +648,14 @@ def broadcast_global_expert_location_metadata(
     if rank_in_group == src_rank:
         return metadata
 
-    metadata = ExpertLocationMetadata.init_by_mapping(
+    received = ExpertLocationMetadata.init_by_mapping(
         model_config,
         metadata.physical_to_logical_map,
         moe_ep_rank=moe_ep_rank,
     )
-    set_global_expert_location_metadata(metadata, allow_overwrite=True)
+    # Refilled, not replaced: a kept graph replays against the dispatch tensors it
+    # captured, and later in-place updates (EPLB, a shrink's repair) go to this one.
+    metadata.adopt_scaled_in_place(received)
     return metadata
 
 
